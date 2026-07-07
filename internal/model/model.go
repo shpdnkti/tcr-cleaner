@@ -71,6 +71,7 @@ type PlanSummary struct {
 }
 
 type RepositoryLimitCheck struct {
+	SourceNamespace      string `json:"source_namespace"`
 	SourceRepository     string `json:"source_repository"`
 	ScannedChartVersions int    `json:"scanned_chart_versions"`
 	DeleteChartVersions  int    `json:"delete_chart_versions"`
@@ -80,6 +81,7 @@ type RepositoryLimitCheck struct {
 }
 
 type ChartLimitCheck struct {
+	SourceNamespace      string `json:"source_namespace"`
 	SourceRepository     string `json:"source_repository"`
 	ChartName            string `json:"chart_name"`
 	ScannedChartVersions int    `json:"scanned_chart_versions"`

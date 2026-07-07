@@ -32,3 +32,27 @@ func TestCleanupPlanCarriesSchemaVersionAndEnvironment(t *testing.T) {
 		t.Fatalf("unexpected JSON: %s", data)
 	}
 }
+
+func TestLimitChecksIncludeSourceNamespaceInJSON(t *testing.T) {
+	check := ChartLimitCheck{
+		SourceNamespace:      "blueking",
+		SourceRepository:     "stable-charts",
+		ChartName:            "bk-foo",
+		ScannedChartVersions: 11,
+		DeleteChartVersions:  1,
+		MaxCount:             10,
+		MaxPercent:           30,
+		Passed:               true,
+	}
+	data, err := json.Marshal(check)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if decoded["source_namespace"] != "blueking" {
+		t.Fatalf("unexpected JSON: %s", data)
+	}
+}

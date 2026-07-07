@@ -54,7 +54,7 @@ type planDependencies struct {
 	newClient   func(cfg config.Config) (tcr.Client, error)
 	build       func(ctx context.Context, cfg config.Config, whitelist model.Whitelist, charts []model.ChartVersion, now time.Time) (model.CleanupPlan, planner.DebugKept, error)
 	writeJSON   func(path string, value any) error
-	writeReport func(path string, plan model.CleanupPlan) error
+	writeReport func(path string, plan model.CleanupPlan, debug planner.DebugKept) error
 	now         func() time.Time
 }
 
@@ -66,18 +66,10 @@ var planDeps = planDependencies{
 	newClient: func(config.Config) (tcr.Client, error) {
 		return nil, errors.New("tcr client adapter is not configured yet")
 	},
-	build:     planner.Build,
-	writeJSON: jsonfile.Write,
-	writeReport: func(path string, plan model.CleanupPlan) error {
-		var builder strings.Builder
-		builder.WriteString("# Cleanup Report\n\n")
-		builder.WriteString("Plan ID: ")
-		builder.WriteString(plan.PlanID)
-		builder.WriteString("\n\n")
-		builder.WriteString("Image deletion is deferred.\n")
-		return os.WriteFile(path, []byte(builder.String()), 0600)
-	},
-	now: time.Now,
+	build:       planner.Build,
+	writeJSON:   jsonfile.Write,
+	writeReport: writeSimplePlanReport,
+	now:         time.Now,
 }
 
 func SetVersionInfo(info version.Info) {
@@ -315,9 +307,95 @@ func runPlan(ctx context.Context, args []string, stderr io.Writer) int {
 			return 1
 		}
 	}
-	if err := planDeps.writeReport(reportPath, plan); err != nil {
+	if err := planDeps.writeReport(reportPath, plan, debug); err != nil {
 		fmt.Fprintf(stderr, "write cleanup report: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func writeSimplePlanReport(path string, plan model.CleanupPlan, debug planner.DebugKept) error {
+	var builder strings.Builder
+	builder.WriteString("# Cleanup Report\n\n")
+	builder.WriteString("- Plan ID: " + plan.PlanID + "\n")
+	builder.WriteString("- Source instance: " + plan.SourceInstanceID + "\n")
+	builder.WriteString("- Source name: " + plan.SourceName + "\n")
+	builder.WriteString("- Created at: " + plan.CreatedAt + "\n")
+	builder.WriteString("- Expires at: " + plan.ExpiresAt + "\n")
+	builder.WriteString("- Total chart versions scanned: " + fmt.Sprintf("%d", plan.Summary.TotalChartVersions) + "\n")
+	builder.WriteString("- Delete chart versions: " + fmt.Sprintf("%d", plan.Summary.DeleteChartVersions) + "\n")
+	builder.WriteString("- Image deletion is deferred.\n\n")
+
+	builder.WriteString("## Source Repositories\n\n")
+	for _, repo := range plan.SourceRepositories {
+		builder.WriteString("- " + repo.SourceNamespace + "/" + repo.SourceRepository + "\n")
+	}
+	builder.WriteString("\n## Repository Limit Checks\n\n")
+	if len(plan.Summary.DeleteLimitsByRepository) == 0 {
+		builder.WriteString("- None\n")
+	} else {
+		for _, check := range plan.Summary.DeleteLimitsByRepository {
+			builder.WriteString(fmt.Sprintf("- %s/%s: scanned=%d delete=%d max_count=%d max_percent=%d passed=%t\n",
+				check.SourceNamespace,
+				check.SourceRepository,
+				check.ScannedChartVersions,
+				check.DeleteChartVersions,
+				check.MaxCount,
+				check.MaxPercent,
+				check.Passed,
+			))
+		}
+	}
+
+	builder.WriteString("\n## Chart Limit Checks\n\n")
+	if len(plan.Summary.DeleteLimitsByChart) == 0 {
+		builder.WriteString("- None\n")
+	} else {
+		for _, check := range plan.Summary.DeleteLimitsByChart {
+			builder.WriteString(fmt.Sprintf("- %s/%s/%s: scanned=%d delete=%d max_count=%d max_percent=%d passed=%t\n",
+				check.SourceNamespace,
+				check.SourceRepository,
+				check.ChartName,
+				check.ScannedChartVersions,
+				check.DeleteChartVersions,
+				check.MaxCount,
+				check.MaxPercent,
+				check.Passed,
+			))
+		}
+	}
+
+	builder.WriteString("\n## Delete Actions\n\n")
+	if len(plan.Actions) == 0 {
+		builder.WriteString("- None\n")
+	} else {
+		for _, action := range plan.Actions {
+			builder.WriteString(fmt.Sprintf("- %s/%s/%s:%s | %s | %s | %s\n",
+				action.SourceNamespace,
+				action.SourceRepository,
+				action.ChartName,
+				action.ChartVersion,
+				action.EffectiveTimestamp,
+				action.EffectiveTimestampSource,
+				action.Reason,
+			))
+		}
+	}
+
+	builder.WriteString("\n## Whitelisted But Absent\n\n")
+	if len(debug.WhitelistedButAbsent) == 0 {
+		builder.WriteString("- None\n")
+	} else {
+		for _, identity := range debug.WhitelistedButAbsent {
+			builder.WriteString(fmt.Sprintf("- %s/%s/%s:%s\n",
+				identity.SourceNamespace,
+				identity.SourceRepository,
+				identity.ChartName,
+				identity.ChartVersion,
+			))
+		}
+	}
+
+	data := []byte(builder.String())
+	return os.WriteFile(path, data, 0600)
 }

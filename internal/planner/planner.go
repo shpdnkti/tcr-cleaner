@@ -37,11 +37,11 @@ type evaluatedChart struct {
 func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, charts []model.ChartVersion, now time.Time) (model.CleanupPlan, DebugKept, error) {
 	_ = ctx
 
-	if whitelist.SchemaVersion != 0 && whitelist.SchemaVersion != 1 {
-		return model.CleanupPlan{}, DebugKept{}, fmt.Errorf("unsupported whitelist schema version %d", whitelist.SchemaVersion)
+	if whitelist.SchemaVersion != 1 {
+		return model.CleanupPlan{}, DebugKept{}, fmt.Errorf("whitelist schema_version must be 1, got %d", whitelist.SchemaVersion)
 	}
-	if whitelist.Environment != "" && whitelist.Environment != cfg.Environment {
-		return model.CleanupPlan{}, DebugKept{}, fmt.Errorf("whitelist environment %q does not match config environment %q", whitelist.Environment, cfg.Environment)
+	if whitelist.Environment != cfg.Environment {
+		return model.CleanupPlan{}, DebugKept{}, fmt.Errorf("whitelist environment must match config environment %q, got %q", cfg.Environment, whitelist.Environment)
 	}
 
 	repositoryScope := make(map[string]config.SourceRepository, len(cfg.SourceRepositories))
@@ -97,7 +97,7 @@ func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, ch
 		scanned = append(scanned, entry)
 		seenChartKeys[chart.Key()] = struct{}{}
 		repositoryCounts[repoKey(chart.SourceNamespace, chart.SourceRepository)]++
-		grouped[groupKey(chart.SourceRepository, chart.ChartName)] = append(grouped[groupKey(chart.SourceRepository, chart.ChartName)], entry)
+		grouped[groupKey(chart.SourceNamespace, chart.SourceRepository, chart.ChartName)] = append(grouped[groupKey(chart.SourceNamespace, chart.SourceRepository, chart.ChartName)], entry)
 	}
 
 	if cfg.Retention.MinLatestPerChart > 0 {
@@ -185,7 +185,7 @@ func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, ch
 			})
 			plan.Summary.DeleteChartVersions++
 			repositoryDeletes[repoKey(entry.chart.SourceNamespace, entry.chart.SourceRepository)]++
-			chartDeletes[groupKey(entry.chart.SourceRepository, entry.chart.ChartName)]++
+			chartDeletes[groupKey(entry.chart.SourceNamespace, entry.chart.SourceRepository, entry.chart.ChartName)]++
 			continue
 		}
 
@@ -204,6 +204,9 @@ func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, ch
 	}
 
 	sort.Slice(plan.Actions, func(i, j int) bool {
+		if plan.Actions[i].SourceNamespace != plan.Actions[j].SourceNamespace {
+			return plan.Actions[i].SourceNamespace < plan.Actions[j].SourceNamespace
+		}
 		if plan.Actions[i].SourceRepository != plan.Actions[j].SourceRepository {
 			return plan.Actions[i].SourceRepository < plan.Actions[j].SourceRepository
 		}
@@ -217,6 +220,9 @@ func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, ch
 	})
 
 	sort.Slice(debug.Kept, func(i, j int) bool {
+		if debug.Kept[i].SourceNamespace != debug.Kept[j].SourceNamespace {
+			return debug.Kept[i].SourceNamespace < debug.Kept[j].SourceNamespace
+		}
 		if debug.Kept[i].SourceRepository != debug.Kept[j].SourceRepository {
 			return debug.Kept[i].SourceRepository < debug.Kept[j].SourceRepository
 		}
@@ -236,6 +242,7 @@ func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, ch
 	for _, repo := range cfg.SourceRepositories {
 		repoKeyValue := repoKey(repo.SourceNamespace, repo.SourceRepository)
 		check := model.RepositoryLimitCheck{
+			SourceNamespace:      repo.SourceNamespace,
 			SourceRepository:     repo.SourceRepository,
 			ScannedChartVersions: repositoryCounts[repoKeyValue],
 			DeleteChartVersions:  repositoryDeletes[repoKeyValue],
@@ -256,6 +263,7 @@ func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, ch
 	for _, key := range groupKeys {
 		group := grouped[key]
 		check := model.ChartLimitCheck{
+			SourceNamespace:      group[0].chart.SourceNamespace,
 			SourceRepository:     group[0].chart.SourceRepository,
 			ChartName:            group[0].chart.ChartName,
 			ScannedChartVersions: len(group),
@@ -270,12 +278,12 @@ func Build(ctx context.Context, cfg config.Config, whitelist model.Whitelist, ch
 
 	for _, check := range repositoryChecks {
 		if !check.Passed {
-			return plan, debug, fmt.Errorf("repository delete limit exceeded for %s", check.SourceRepository)
+			return plan, debug, fmt.Errorf("repository delete limit exceeded for %s/%s", check.SourceNamespace, check.SourceRepository)
 		}
 	}
 	for _, check := range chartChecks {
 		if !check.Passed {
-			return plan, debug, fmt.Errorf("chart delete limit exceeded for %s/%s", check.SourceRepository, check.ChartName)
+			return plan, debug, fmt.Errorf("chart delete limit exceeded for %s/%s/%s", check.SourceNamespace, check.SourceRepository, check.ChartName)
 		}
 	}
 
@@ -286,8 +294,8 @@ func repoKey(namespace, repository string) string {
 	return namespace + "|" + repository
 }
 
-func groupKey(repository, chart string) string {
-	return repository + "|" + chart
+func groupKey(namespace, repository, chart string) string {
+	return namespace + "|" + repository + "|" + chart
 }
 
 func withinDeleteLimit(deleteCount, scannedCount, maxCount, maxPercent int) bool {

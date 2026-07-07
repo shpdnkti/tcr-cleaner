@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -34,7 +35,12 @@ func TestRunWhitelistAddSingleEntry(t *testing.T) {
 			return cfg, nil
 		},
 		newStore: func(config.Config) (anyStore, error) {
-			return noopStore{}, nil
+			return whitelistStoreStub{
+				latest: model.Whitelist{
+					SchemaVersion: 1,
+					Environment:   "tcr-abc123",
+				},
+			}, nil
 		},
 		newChecker: func(config.Config) (whitelist.SourcePresenceChecker, error) {
 			return noopChecker{}, nil
@@ -182,7 +188,12 @@ func TestRunPlanBuildsCleanupPlanWithInjectedAdapters(t *testing.T) {
 			return cfg, nil
 		},
 		newStore: func(config.Config) (anyStore, error) {
-			return noopStore{}, nil
+			return whitelistStoreStub{
+				latest: model.Whitelist{
+					SchemaVersion: 1,
+					Environment:   "tcr-abc123",
+				},
+			}, nil
 		},
 		newClient: func(config.Config) (tcr.Client, error) {
 			return fakePlanClient{
@@ -211,10 +222,13 @@ func TestRunPlanBuildsCleanupPlanWithInjectedAdapters(t *testing.T) {
 			}
 			return nil
 		},
-		writeReport: func(path string, plan model.CleanupPlan) error {
+		writeReport: func(path string, plan model.CleanupPlan, debug planner.DebugKept) error {
 			gotReportPath = path
 			if plan.PlanID == "" {
 				t.Fatalf("plan id should not be empty")
+			}
+			if len(debug.Kept) == 0 {
+				t.Fatalf("debug kept entries should not be empty")
 			}
 			return nil
 		},
@@ -251,6 +265,135 @@ func TestRunPlanBuildsCleanupPlanWithInjectedAdapters(t *testing.T) {
 	}
 }
 
+func TestRunPlanReportIncludesPlannerDetails(t *testing.T) {
+	reportPath := t.TempDir() + "/cleanup-report.md"
+	outputPath := t.TempDir() + "/cleanup-plan.json"
+	originalPlanDeps := planDeps
+
+	restore := overridePlanDeps(planDependencies{
+		loadConfig: func(string) (config.Config, error) {
+			return config.Config{
+				Environment: "tcr-abc123",
+				Registry: config.Registry{
+					SourceName:       "tcr-gz",
+					SourceInstanceID: "tcr-abc123",
+				},
+				SourceRepositories: []config.SourceRepository{
+					{SourceNamespace: "blueking", SourceRepository: "stable-charts"},
+				},
+			}, nil
+		},
+		newStore: func(config.Config) (anyStore, error) {
+			return noopStore{}, nil
+		},
+		newClient: func(config.Config) (tcr.Client, error) {
+			return fakePlanClient{}, nil
+		},
+		build: func(context.Context, config.Config, model.Whitelist, []model.ChartVersion, time.Time) (model.CleanupPlan, planner.DebugKept, error) {
+			return model.CleanupPlan{
+					SchemaVersion:    1,
+					PlanID:           "20260707-100000-tcr-abc123",
+					Environment:      "tcr-abc123",
+					CreatedAt:        "2026-07-07T10:00:00+08:00",
+					ExpiresAt:        "2026-07-08T10:00:00+08:00",
+					SourceInstanceID: "tcr-abc123",
+					SourceName:       "tcr-gz",
+					SourceRepositories: []model.SourceRepository{
+						{SourceNamespace: "blueking", SourceRepository: "stable-charts"},
+					},
+					ImageCleanup: "deferred",
+					Summary: model.PlanSummary{
+						TotalChartVersions:  11,
+						DeleteChartVersions: 1,
+						DeleteLimitsByRepository: []model.RepositoryLimitCheck{{
+							SourceNamespace:      "blueking",
+							SourceRepository:     "stable-charts",
+							ScannedChartVersions: 11,
+							DeleteChartVersions:  1,
+							MaxCount:             200,
+							MaxPercent:           20,
+							Passed:               true,
+						}},
+						DeleteLimitsByChart: []model.ChartLimitCheck{{
+							SourceNamespace:      "blueking",
+							SourceRepository:     "stable-charts",
+							ChartName:            "bk-foo",
+							ScannedChartVersions: 11,
+							DeleteChartVersions:  1,
+							MaxCount:             10,
+							MaxPercent:           30,
+							Passed:               true,
+						}},
+					},
+					Actions: []model.PlanAction{{
+						Action: "delete_chart_version",
+						SourceIdentity: model.SourceIdentity{
+							SourceInstanceID: "tcr-abc123",
+							SourceNamespace:  "blueking",
+							SourceRepository: "stable-charts",
+							ChartName:        "bk-foo",
+							ChartVersion:     "1.2.3",
+						},
+						EffectiveTimestamp:       "2026-02-01T12:00:00+08:00",
+						EffectiveTimestampSource: "pushed_at",
+						Reason:                   "older_than_90_days_and_not_latest_10_and_not_whitelisted",
+						ImageCleanup:             "deferred",
+					}},
+				}, planner.DebugKept{
+					WhitelistedButAbsent: []model.SourceIdentity{{
+						SourceInstanceID: "tcr-abc123",
+						SourceNamespace:  "blueking",
+						SourceRepository: "stable-charts",
+						ChartName:        "bk-missing",
+						ChartVersion:     "9.9.9",
+					}},
+				}, nil
+		},
+		writeJSON:   originalPlanDeps.writeJSON,
+		writeReport: originalPlanDeps.writeReport,
+		now: func() time.Time {
+			return time.Date(2026, 7, 7, 10, 0, 0, 0, time.FixedZone("CST", 8*60*60))
+		},
+	})
+	defer restore()
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := Run(context.Background(), []string{
+		"plan",
+		"--config", "config/tcr-abc123.yaml",
+		"--output", outputPath,
+		"--report", reportPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("Run code = %d, stderr = %q", code, stderr.String())
+	}
+
+	reportBytes, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("read report: %v", err)
+	}
+	report := string(reportBytes)
+	for _, want := range []string{
+		"20260707-100000-tcr-abc123",
+		"tcr-gz",
+		"Total chart versions scanned: 11",
+		"Delete chart versions: 1",
+		"blueking/stable-charts",
+		"bk-foo",
+		"1.2.3",
+		"2026-02-01T12:00:00+08:00",
+		"older_than_90_days_and_not_latest_10_and_not_whitelisted",
+		"bk-missing",
+		"2026-07-08T10:00:00+08:00",
+		"Image deletion is deferred",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("report missing %q\nreport:\n%s", want, report)
+		}
+	}
+}
+
 type noopStore struct{}
 
 func (noopStore) GetLatest(context.Context) (model.Whitelist, error) {
@@ -266,6 +409,26 @@ func (noopStore) PutLatest(context.Context, model.Whitelist) error {
 }
 
 func (noopStore) VerifyLatestContains(context.Context, []model.SourceIdentity) error {
+	return nil
+}
+
+type whitelistStoreStub struct {
+	latest model.Whitelist
+}
+
+func (s whitelistStoreStub) GetLatest(context.Context) (model.Whitelist, error) {
+	return s.latest, nil
+}
+
+func (whitelistStoreStub) PutHistory(context.Context, string, model.Whitelist) error {
+	return nil
+}
+
+func (whitelistStoreStub) PutLatest(context.Context, model.Whitelist) error {
+	return nil
+}
+
+func (whitelistStoreStub) VerifyLatestContains(context.Context, []model.SourceIdentity) error {
 	return nil
 }
 
