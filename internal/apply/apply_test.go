@@ -261,6 +261,95 @@ func TestRunRejectsActionWithMissingIdentityFieldWithoutClientCalls(t *testing.T
 	}
 }
 
+func TestRunRejectsPlanWhoseDeleteCountExceedsRepositoryLimitWithoutClientCalls(t *testing.T) {
+	cfg := validConfig()
+	cfg.Safety.MaxDeletePerRepository.MaxCount = 1
+	plan := validPlan(
+		planAction("stable-charts", "bk-app", "1.0.0"),
+		planAction("stable-charts", "bk-foo", "2.0.0"),
+	)
+	plan.Summary.DeleteLimitsByRepository[0].MaxCount = 1
+	client := &fakeClient{}
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "repository delete limit exceeded") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 || len(client.deleteCalls) != 0 {
+		t.Fatalf("exists calls = %#v, delete calls = %#v, want none", client.existsCalls, client.deleteCalls)
+	}
+}
+
+func TestRunRejectsPlanWithFailedSummaryLimitCheckWithoutClientCalls(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	plan.Summary.DeleteLimitsByRepository[0].Passed = false
+	client := &fakeClient{}
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "plan summary repository limit check failed") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 || len(client.deleteCalls) != 0 {
+		t.Fatalf("exists calls = %#v, delete calls = %#v, want none", client.existsCalls, client.deleteCalls)
+	}
+}
+
+func TestRunRevalidatesWhitelistEvenWhenConfigFlagsAreFalse(t *testing.T) {
+	cfg := validConfig()
+	cfg.Plan.ApplyRevalidatesWhitelist = false
+	cfg.Plan.ApplyRevalidatesSourceChartExists = false
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	latestWhitelist := model.Whitelist{
+		SchemaVersion: 1,
+		Environment:   cfg.Environment,
+		Entries: []model.WhitelistEntry{{
+			SourceIdentity: plan.Actions[0].SourceIdentity,
+		}},
+	}
+	client := &fakeClient{}
+
+	got, err := Run(context.Background(), cfg, plan, plan.PlanID, latestWhitelist, client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 {
+		t.Fatalf("exists calls = %#v, want none", client.existsCalls)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("delete calls = %#v, want none", client.deleteCalls)
+	}
+	if len(got.Skipped) != 1 || got.Skipped[0].Status != "skipped_newly_whitelisted" {
+		t.Fatalf("Skipped = %#v", got.Skipped)
+	}
+}
+
+func TestRunRevalidatesSourceExistenceEvenWhenConfigFlagsAreFalse(t *testing.T) {
+	cfg := validConfig()
+	cfg.Plan.ApplyRevalidatesWhitelist = false
+	cfg.Plan.ApplyRevalidatesSourceChartExists = false
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	client := &fakeClient{
+		exists: map[string]bool{
+			plan.Actions[0].Key(): false,
+		},
+	}
+
+	got, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 1 {
+		t.Fatalf("exists calls = %#v, want 1", client.existsCalls)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("delete calls = %#v, want none", client.deleteCalls)
+	}
+	if len(got.Skipped) != 1 || got.Skipped[0].Status != "skipped_already_absent" {
+		t.Fatalf("Skipped = %#v", got.Skipped)
+	}
+}
+
 func TestRunSucceedsForNoOpPlan(t *testing.T) {
 	cfg := validConfig()
 	plan := validPlan()
@@ -322,6 +411,16 @@ func validConfig() config.Config {
 		SourceRepositories: []config.SourceRepository{
 			{SourceNamespace: "blueking", SourceRepository: "stable-charts"},
 		},
+		Safety: config.Safety{
+			MaxDeletePerRepository: config.DeleteLimit{
+				MaxCount:   200,
+				MaxPercent: 20,
+			},
+			MaxDeletePerChart: config.DeleteLimit{
+				MaxCount:   10,
+				MaxPercent: 30,
+			},
+		},
 		Plan: config.Plan{
 			ApplyRevalidatesWhitelist:         true,
 			ApplyRevalidatesSourceChartExists: true,
@@ -330,15 +429,71 @@ func validConfig() config.Config {
 }
 
 func validPlan(actions ...model.PlanAction) model.CleanupPlan {
-	return model.CleanupPlan{
+	plan := model.CleanupPlan{
 		SchemaVersion:    1,
 		PlanID:           "20260707-100000-tcr-abc123",
 		Environment:      "tcr-abc123",
 		CreatedAt:        "2026-07-07T10:00:00+08:00",
 		ExpiresAt:        "2026-07-08T10:00:00+08:00",
 		SourceInstanceID: "tcr-abc123",
-		Actions:          actions,
+		SourceRepositories: []model.SourceRepository{
+			{SourceNamespace: "blueking", SourceRepository: "stable-charts"},
+		},
+		CleanupTarget:  "source_chart_versions",
+		TargetDeletion: "delete_event_synchronization",
+		ImageCleanup:   "deferred",
+		Actions:        actions,
 	}
+	plan.Summary.DeleteChartVersions = len(actions)
+	repoCounts := map[string]int{}
+	chartCounts := map[string]int{}
+	for _, action := range actions {
+		repoCounts[action.SourceNamespace+"|"+action.SourceRepository]++
+		chartCounts[action.SourceNamespace+"|"+action.SourceRepository+"|"+action.ChartName]++
+	}
+	totalChartVersions := 0
+	plan.Summary.DeleteLimitsByRepository = append(plan.Summary.DeleteLimitsByRepository, model.RepositoryLimitCheck{
+		SourceNamespace:      "blueking",
+		SourceRepository:     "stable-charts",
+		ScannedChartVersions: repoCounts["blueking|stable-charts"] * 10,
+		DeleteChartVersions:  repoCounts["blueking|stable-charts"],
+		MaxCount:             200,
+		MaxPercent:           20,
+		Passed:               true,
+	})
+	totalChartVersions += repoCounts["blueking|stable-charts"] * 10
+	delete(repoCounts, "blueking|stable-charts")
+	for key, deleteCount := range repoCounts {
+		parts := strings.Split(key, "|")
+		plan.Summary.DeleteLimitsByRepository = append(plan.Summary.DeleteLimitsByRepository, model.RepositoryLimitCheck{
+			SourceNamespace:      parts[0],
+			SourceRepository:     parts[1],
+			ScannedChartVersions: deleteCount * 10,
+			DeleteChartVersions:  deleteCount,
+			MaxCount:             200,
+			MaxPercent:           20,
+			Passed:               true,
+		})
+		totalChartVersions += deleteCount * 10
+	}
+	chartChecks := make([]model.ChartLimitCheck, 0, len(actions))
+	for key, deleteCount := range chartCounts {
+		parts := strings.Split(key, "|")
+		chartChecks = append(chartChecks, model.ChartLimitCheck{
+			SourceNamespace:      parts[0],
+			SourceRepository:     parts[1],
+			ChartName:            parts[2],
+			ScannedChartVersions: deleteCount * 10,
+			DeleteChartVersions:  deleteCount,
+			MaxCount:             10,
+			MaxPercent:           30,
+			Passed:               true,
+		})
+	}
+	plan.Summary.DeleteLimitsByChart = chartChecks
+	plan.Summary.TotalChartVersions = totalChartVersions
+	plan.Summary.ProtectedByRecentDays = totalChartVersions - len(actions)
+	return plan
 }
 
 func emptyWhitelist(environment string) model.Whitelist {
@@ -358,7 +513,8 @@ func planAction(repository, chart, version string) model.PlanAction {
 			ChartName:        chart,
 			ChartVersion:     version,
 		},
-		Reason: "older_than_90_days_and_not_latest_10_and_not_whitelisted",
+		Reason:       "older_than_90_days_and_not_latest_10_and_not_whitelisted",
+		ImageCleanup: "deferred",
 	}
 }
 

@@ -124,6 +124,12 @@ func (c Config) Validate() error {
 		}
 		seen[key] = true
 	}
+	if !c.Plan.ApplyRevalidatesWhitelist {
+		return fmt.Errorf("plan.apply_revalidates_whitelist must be true")
+	}
+	if !c.Plan.ApplyRevalidatesSourceChartExists {
+		return fmt.Errorf("plan.apply_revalidates_source_chart_exists must be true")
+	}
 	return nil
 }
 

@@ -101,3 +101,46 @@ whitelist_store:
 		t.Fatalf("expected whitelist path error, got %v", err)
 	}
 }
+
+func TestLoadRejectsApplyWhitelistRevalidationDisabled(t *testing.T) {
+	path := writeTempConfig(t, `
+config_schema_version: 1
+environment: tcr-abc123
+registry:
+  source_instance_id: tcr-abc123
+source_repositories:
+  - source_namespace: blueking
+    source_repository: stable-charts
+whitelist_store:
+  latest_key: whitelist/tcr-abc123/latest.json
+  history_prefix: whitelist/tcr-abc123/history/
+plan:
+  apply_revalidates_whitelist: false
+  apply_revalidates_source_chart_exists: true
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "plan.apply_revalidates_whitelist must be true") {
+		t.Fatalf("expected apply whitelist revalidation error, got %v", err)
+	}
+}
+
+func TestLoadRejectsApplySourceExistenceRevalidationOmitted(t *testing.T) {
+	path := writeTempConfig(t, `
+config_schema_version: 1
+environment: tcr-abc123
+registry:
+  source_instance_id: tcr-abc123
+source_repositories:
+  - source_namespace: blueking
+    source_repository: stable-charts
+whitelist_store:
+  latest_key: whitelist/tcr-abc123/latest.json
+  history_prefix: whitelist/tcr-abc123/history/
+plan:
+  apply_revalidates_whitelist: true
+`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "plan.apply_revalidates_source_chart_exists must be true") {
+		t.Fatalf("expected apply source existence revalidation error, got %v", err)
+	}
+}
