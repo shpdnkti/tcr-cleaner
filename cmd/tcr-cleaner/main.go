@@ -15,12 +15,11 @@ var (
 )
 
 func main() {
-	code := cli.Run(context.Background(), os.Args[1:], os.Stdout, os.Stderr, cli.Deps{
-		Version: version.Info{
-			Version:   versionValue,
-			Commit:    commitValue,
-			BuildTime: buildTime,
-		},
+	cli.SetVersionInfo(version.Info{
+		Version:   versionValue,
+		Commit:    commitValue,
+		BuildTime: buildTime,
 	})
+	code := cli.Run(context.Background(), os.Args[1:], os.Stdout, os.Stderr)
 	os.Exit(code)
 }

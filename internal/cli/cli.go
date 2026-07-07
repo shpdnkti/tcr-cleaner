@@ -8,11 +8,21 @@ import (
 	"github.com/shpdnkti/tcr-cleaner/internal/version"
 )
 
-type Deps struct {
-	Version version.Info
+var defaultVersionInfo = version.Info{
+	Version:   "dev",
+	Commit:    "unknown",
+	BuildTime: "unknown",
 }
 
-func Run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer, deps Deps) int {
+func SetVersionInfo(info version.Info) {
+	defaultVersionInfo = info
+}
+
+func Run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer) int {
+	return runWithVersionInfo(ctx, args, stdout, stderr, defaultVersionInfo)
+}
+
+func runWithVersionInfo(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer, info version.Info) int {
 	_ = ctx
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: tcr-cleaner <version|whitelist|plan|apply>")
@@ -20,7 +30,7 @@ func Run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer,
 	}
 	switch args[0] {
 	case "version":
-		if err := version.Write(stdout, deps.Version); err != nil {
+		if err := version.Write(stdout, info); err != nil {
 			fmt.Fprintf(stderr, "write version: %v\n", err)
 			return 1
 		}
