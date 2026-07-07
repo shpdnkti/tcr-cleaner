@@ -1,0 +1,280 @@
+package apply
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shpdnkti/tcr-cleaner/internal/config"
+	"github.com/shpdnkti/tcr-cleaner/internal/model"
+	"github.com/shpdnkti/tcr-cleaner/internal/tcr"
+)
+
+func TestRunRejectsMissingConfirmPlanID(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+
+	_, err := Run(context.Background(), cfg, plan, "", model.Whitelist{}, &fakeClient{}, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "confirm plan id is required") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestRunRejectsMismatchedConfirmPlanID(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+
+	_, err := Run(context.Background(), cfg, plan, "wrong-plan-id", model.Whitelist{}, &fakeClient{}, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "confirm plan id") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestRunRejectsExpiredPlan(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, model.Whitelist{}, &fakeClient{}, parseRFC3339(t, "2026-07-08T10:00:01+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "plan expired") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestRunRejectsUnsupportedPlanSchema(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+	plan.SchemaVersion = 2
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, model.Whitelist{}, &fakeClient{}, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "schema_version must be 1") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestRunSkipsNewlyWhitelistedAction(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	latestWhitelist := model.Whitelist{
+		SchemaVersion: 1,
+		Environment:   cfg.Environment,
+		Entries: []model.WhitelistEntry{{
+			SourceIdentity: plan.Actions[0].SourceIdentity,
+		}},
+	}
+	client := &fakeClient{}
+
+	got, err := Run(context.Background(), cfg, plan, plan.PlanID, latestWhitelist, client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 {
+		t.Fatalf("exists calls = %#v, want none", client.existsCalls)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("delete calls = %#v, want none", client.deleteCalls)
+	}
+	wantSkipped := []model.ApplyEntry{{
+		SourceIdentity: plan.Actions[0].SourceIdentity,
+		Status:         "skipped_newly_whitelisted",
+		AuditID:        nil,
+		Message:        "source chart version is now whitelisted",
+	}}
+	if !reflect.DeepEqual(got.Skipped, wantSkipped) {
+		t.Fatalf("Skipped = %#v, want %#v", got.Skipped, wantSkipped)
+	}
+}
+
+func TestRunSkipsAlreadyAbsentSourceChartVersion(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	client := &fakeClient{
+		exists: map[string]bool{
+			plan.Actions[0].Key(): false,
+		},
+	}
+
+	got, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("delete calls = %#v, want none", client.deleteCalls)
+	}
+	if len(got.Skipped) != 1 || got.Skipped[0].Status != "skipped_already_absent" {
+		t.Fatalf("Skipped = %#v", got.Skipped)
+	}
+}
+
+func TestRunSkipsUnverifiableSourceIdentity(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	client := &fakeClient{
+		existsErrs: map[string]error{
+			plan.Actions[0].Key(): errors.New("timeout"),
+		},
+	}
+
+	got, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.deleteCalls) != 0 {
+		t.Fatalf("delete calls = %#v, want none", client.deleteCalls)
+	}
+	if len(got.Skipped) != 1 || got.Skipped[0].Status != "skipped_unverifiable" || !strings.Contains(got.Skipped[0].Message, "timeout") {
+		t.Fatalf("Skipped = %#v", got.Skipped)
+	}
+}
+
+func TestRunStopsAfterFirstDeleteFailure(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(
+		planAction("stable-charts", "bk-app", "1.0.0"),
+		planAction("stable-charts", "bk-app", "0.9.0"),
+		planAction("stable-charts", "bk-foo", "2.0.0"),
+	)
+	firstAuditID := "audit-1"
+	client := &fakeClient{
+		exists: map[string]bool{
+			plan.Actions[0].Key(): true,
+			plan.Actions[1].Key(): true,
+			plan.Actions[2].Key(): true,
+		},
+		deleteResults: map[string]tcr.DeleteResult{
+			plan.Actions[0].Key(): {AuditID: &firstAuditID},
+		},
+		deleteErrs: map[string]error{
+			plan.Actions[1].Key(): errors.New("permission denied"),
+		},
+	}
+
+	got, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "delete source chart version") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if got.Deleted == nil || len(got.Deleted) != 1 || got.Deleted[0].AuditID == nil || *got.Deleted[0].AuditID != firstAuditID {
+		t.Fatalf("Deleted = %#v", got.Deleted)
+	}
+	if len(got.Failed) != 1 || got.Failed[0].Status != "failed_delete" || !strings.Contains(got.Failed[0].Message, "permission denied") {
+		t.Fatalf("Failed = %#v", got.Failed)
+	}
+	if len(client.deleteCalls) != 2 {
+		t.Fatalf("delete calls = %#v, want 2", client.deleteCalls)
+	}
+	if len(client.existsCalls) != 2 {
+		t.Fatalf("exists calls = %#v, want 2", client.existsCalls)
+	}
+}
+
+func TestRunSucceedsForNoOpPlan(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+	client := &fakeClient{}
+
+	got, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+	if got.SchemaVersion != 1 || got.Environment != cfg.Environment || got.PlanID != plan.PlanID {
+		t.Fatalf("ApplyResult = %#v", got)
+	}
+	if len(got.Deleted) != 0 || len(got.Skipped) != 0 || len(got.Failed) != 0 {
+		t.Fatalf("ApplyResult = %#v", got)
+	}
+}
+
+type fakeClient struct {
+	exists        map[string]bool
+	existsErrs    map[string]error
+	deleteResults map[string]tcr.DeleteResult
+	deleteErrs    map[string]error
+	existsCalls   []model.SourceIdentity
+	deleteCalls   []model.SourceIdentity
+}
+
+func (f *fakeClient) ListChartVersions(context.Context, string, string) ([]model.ChartVersion, error) {
+	return nil, nil
+}
+
+func (f *fakeClient) Exists(_ context.Context, id model.SourceIdentity) (bool, error) {
+	f.existsCalls = append(f.existsCalls, id)
+	if err, ok := f.existsErrs[id.Key()]; ok {
+		return false, err
+	}
+	if exists, ok := f.exists[id.Key()]; ok {
+		return exists, nil
+	}
+	return true, nil
+}
+
+func (f *fakeClient) Delete(_ context.Context, id model.SourceIdentity) (tcr.DeleteResult, error) {
+	f.deleteCalls = append(f.deleteCalls, id)
+	if err, ok := f.deleteErrs[id.Key()]; ok {
+		return tcr.DeleteResult{}, err
+	}
+	if result, ok := f.deleteResults[id.Key()]; ok {
+		return result, nil
+	}
+	return tcr.DeleteResult{}, nil
+}
+
+func validConfig() config.Config {
+	return config.Config{
+		Environment: "tcr-abc123",
+		Registry: config.Registry{
+			SourceInstanceID: "tcr-abc123",
+		},
+		SourceRepositories: []config.SourceRepository{
+			{SourceNamespace: "blueking", SourceRepository: "stable-charts"},
+		},
+		Plan: config.Plan{
+			ApplyRevalidatesWhitelist:         true,
+			ApplyRevalidatesSourceChartExists: true,
+		},
+	}
+}
+
+func validPlan(actions ...model.PlanAction) model.CleanupPlan {
+	return model.CleanupPlan{
+		SchemaVersion:    1,
+		PlanID:           "20260707-100000-tcr-abc123",
+		Environment:      "tcr-abc123",
+		CreatedAt:        "2026-07-07T10:00:00+08:00",
+		ExpiresAt:        "2026-07-08T10:00:00+08:00",
+		SourceInstanceID: "tcr-abc123",
+		Actions:          actions,
+	}
+}
+
+func emptyWhitelist(environment string) model.Whitelist {
+	return model.Whitelist{
+		SchemaVersion: 1,
+		Environment:   environment,
+	}
+}
+
+func planAction(repository, chart, version string) model.PlanAction {
+	return model.PlanAction{
+		Action: "delete_chart_version",
+		SourceIdentity: model.SourceIdentity{
+			SourceInstanceID: "tcr-abc123",
+			SourceNamespace:  "blueking",
+			SourceRepository: repository,
+			ChartName:        chart,
+			ChartVersion:     version,
+		},
+		Reason: "older_than_90_days_and_not_latest_10_and_not_whitelisted",
+	}
+}
+
+func parseRFC3339(t *testing.T, value string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", value, err)
+	}
+	return parsed
+}

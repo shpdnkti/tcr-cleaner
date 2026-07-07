@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"reflect"
 	"strings"
@@ -396,6 +397,237 @@ func TestRunPlanReportIncludesPlannerDetails(t *testing.T) {
 		if !strings.Contains(report, want) {
 			t.Fatalf("report missing %q\nreport:\n%s", want, report)
 		}
+	}
+}
+
+func TestRunApplyRequiresConfirmPlanID(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := Run(context.Background(), []string{
+		"apply",
+		"--config", "config/tcr-abc123.yaml",
+		"--plan", "cleanup-plan.json",
+		"--report", "cleanup-apply-report.md",
+		"--result", "cleanup-apply-result.json",
+	}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("Run code = %d, want 2, stderr = %q", code, stderr.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "--config, --plan, --confirm-plan-id, --report, and --result are required") {
+		t.Fatalf("stderr = %q", got)
+	}
+}
+
+func TestRunApplyWritesResultAndReport(t *testing.T) {
+	cfg := config.Config{
+		Environment: "tcr-abc123",
+		Registry: config.Registry{
+			SourceInstanceID: "tcr-abc123",
+		},
+	}
+	plan := model.CleanupPlan{
+		SchemaVersion:    1,
+		PlanID:           "20260707-100000-tcr-abc123",
+		Environment:      "tcr-abc123",
+		ExpiresAt:        "2026-07-08T10:00:00+08:00",
+		SourceInstanceID: "tcr-abc123",
+	}
+	result := model.ApplyResult{
+		SchemaVersion: 1,
+		Environment:   "tcr-abc123",
+		PlanID:        plan.PlanID,
+		Deleted: []model.ApplyEntry{{
+			SourceIdentity: model.SourceIdentity{
+				SourceInstanceID: "tcr-abc123",
+				SourceNamespace:  "blueking",
+				SourceRepository: "stable-charts",
+				ChartName:        "bk-app",
+				ChartVersion:     "1.0.0",
+			},
+			Status: "deleted",
+		}},
+	}
+
+	var wroteResult model.ApplyResult
+	var gotReportPath string
+	var reportValue model.ApplyResult
+	var gotConfirmPlanID string
+	var gotWhitelist model.Whitelist
+
+	restore := overrideApplyDeps(applyDependencies{
+		loadConfig: func(path string) (config.Config, error) {
+			if path != "config/tcr-abc123.yaml" {
+				t.Fatalf("config path = %q", path)
+			}
+			return cfg, nil
+		},
+		readPlan: func(path string) (model.CleanupPlan, error) {
+			if path != "cleanup-plan.json" {
+				t.Fatalf("plan path = %q", path)
+			}
+			return plan, nil
+		},
+		newStore: func(config.Config) (anyStore, error) {
+			return whitelistStoreStub{
+				latest: model.Whitelist{
+					SchemaVersion: 1,
+					Environment:   "tcr-abc123",
+				},
+			}, nil
+		},
+		newClient: func(config.Config) (tcr.Client, error) {
+			return fakePlanClient{}, nil
+		},
+		run: func(_ context.Context, _ config.Config, gotPlan model.CleanupPlan, confirmPlanID string, whitelist model.Whitelist, _ tcr.Client, _ time.Time) (model.ApplyResult, error) {
+			if !reflect.DeepEqual(gotPlan, plan) {
+				t.Fatalf("plan = %#v, want %#v", gotPlan, plan)
+			}
+			gotConfirmPlanID = confirmPlanID
+			gotWhitelist = whitelist
+			return result, nil
+		},
+		writeJSON: func(path string, value any) error {
+			if path != "cleanup-apply-result.json" {
+				t.Fatalf("result path = %q", path)
+			}
+			got, ok := value.(model.ApplyResult)
+			if !ok {
+				t.Fatalf("unexpected value %#v", value)
+			}
+			wroteResult = got
+			return nil
+		},
+		writeReport: func(path string, got model.ApplyResult) error {
+			gotReportPath = path
+			reportValue = got
+			return nil
+		},
+		now: func() time.Time {
+			return time.Date(2026, 7, 7, 10, 0, 0, 0, time.FixedZone("CST", 8*60*60))
+		},
+	})
+	defer restore()
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := Run(context.Background(), []string{
+		"apply",
+		"--config", "config/tcr-abc123.yaml",
+		"--plan", "cleanup-plan.json",
+		"--confirm-plan-id", plan.PlanID,
+		"--report", "cleanup-apply-report.md",
+		"--result", "cleanup-apply-result.json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("Run code = %d, stderr = %q", code, stderr.String())
+	}
+	if gotConfirmPlanID != plan.PlanID {
+		t.Fatalf("confirm plan id = %q", gotConfirmPlanID)
+	}
+	if gotWhitelist.Environment != "tcr-abc123" {
+		t.Fatalf("whitelist = %#v", gotWhitelist)
+	}
+	if !reflect.DeepEqual(wroteResult, result) {
+		t.Fatalf("result = %#v, want %#v", wroteResult, result)
+	}
+	if gotReportPath != "cleanup-apply-report.md" {
+		t.Fatalf("report path = %q", gotReportPath)
+	}
+	if !reflect.DeepEqual(reportValue, result) {
+		t.Fatalf("report value = %#v, want %#v", reportValue, result)
+	}
+}
+
+func TestRunApplyReturnsRuntimeFailureCode(t *testing.T) {
+	partial := model.ApplyResult{
+		SchemaVersion: 1,
+		Environment:   "tcr-abc123",
+		PlanID:        "20260707-100000-tcr-abc123",
+		Failed: []model.ApplyEntry{{
+			SourceIdentity: model.SourceIdentity{
+				SourceInstanceID: "tcr-abc123",
+				SourceNamespace:  "blueking",
+				SourceRepository: "stable-charts",
+				ChartName:        "bk-app",
+				ChartVersion:     "1.0.0",
+			},
+			Status:  "failed_delete",
+			Message: "boom",
+		}},
+	}
+	var wroteResult model.ApplyResult
+	var wroteReport model.ApplyResult
+
+	restore := overrideApplyDeps(applyDependencies{
+		loadConfig: func(string) (config.Config, error) {
+			return config.Config{
+				Environment: "tcr-abc123",
+				Registry: config.Registry{
+					SourceInstanceID: "tcr-abc123",
+				},
+			}, nil
+		},
+		readPlan: func(string) (model.CleanupPlan, error) {
+			return model.CleanupPlan{
+				SchemaVersion:    1,
+				PlanID:           "20260707-100000-tcr-abc123",
+				Environment:      "tcr-abc123",
+				ExpiresAt:        "2026-07-08T10:00:00+08:00",
+				SourceInstanceID: "tcr-abc123",
+			}, nil
+		},
+		newStore: func(config.Config) (anyStore, error) {
+			return whitelistStoreStub{
+				latest: model.Whitelist{
+					SchemaVersion: 1,
+					Environment:   "tcr-abc123",
+				},
+			}, nil
+		},
+		newClient: func(config.Config) (tcr.Client, error) {
+			return fakePlanClient{}, nil
+		},
+		run: func(context.Context, config.Config, model.CleanupPlan, string, model.Whitelist, tcr.Client, time.Time) (model.ApplyResult, error) {
+			return partial, errors.New("boom")
+		},
+		writeJSON: func(_ string, value any) error {
+			got, ok := value.(model.ApplyResult)
+			if !ok {
+				t.Fatalf("unexpected value %#v", value)
+			}
+			wroteResult = got
+			return nil
+		},
+		writeReport: func(_ string, got model.ApplyResult) error {
+			wroteReport = got
+			return nil
+		},
+		now: time.Now,
+	})
+	defer restore()
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := Run(context.Background(), []string{
+		"apply",
+		"--config", "config/tcr-abc123.yaml",
+		"--plan", "cleanup-plan.json",
+		"--confirm-plan-id", "20260707-100000-tcr-abc123",
+		"--report", "cleanup-apply-report.md",
+		"--result", "cleanup-apply-result.json",
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("Run code = %d, want 1, stderr = %q", code, stderr.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "apply cleanup plan: boom") {
+		t.Fatalf("stderr = %q", got)
+	}
+	if !reflect.DeepEqual(wroteResult, partial) {
+		t.Fatalf("result = %#v, want %#v", wroteResult, partial)
+	}
+	if !reflect.DeepEqual(wroteReport, partial) {
+		t.Fatalf("report = %#v, want %#v", wroteReport, partial)
 	}
 }
 

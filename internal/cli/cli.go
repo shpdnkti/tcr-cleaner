@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/shpdnkti/tcr-cleaner/internal/apply"
 	"github.com/shpdnkti/tcr-cleaner/internal/artifact"
 	"github.com/shpdnkti/tcr-cleaner/internal/config"
 	"github.com/shpdnkti/tcr-cleaner/internal/jsonfile"
@@ -72,6 +73,38 @@ var planDeps = planDependencies{
 	now:         time.Now,
 }
 
+type applyDependencies struct {
+	loadConfig  func(path string) (config.Config, error)
+	readPlan    func(path string) (model.CleanupPlan, error)
+	newStore    func(cfg config.Config) (anyStore, error)
+	newClient   func(cfg config.Config) (tcr.Client, error)
+	run         func(ctx context.Context, cfg config.Config, plan model.CleanupPlan, confirmPlanID string, whitelist model.Whitelist, tcrClient tcr.Client, now time.Time) (model.ApplyResult, error)
+	writeJSON   func(path string, value any) error
+	writeReport func(path string, result model.ApplyResult) error
+	now         func() time.Time
+}
+
+var applyDeps = applyDependencies{
+	loadConfig: config.Load,
+	readPlan: func(path string) (model.CleanupPlan, error) {
+		var plan model.CleanupPlan
+		if err := jsonfile.Read(path, &plan); err != nil {
+			return model.CleanupPlan{}, err
+		}
+		return plan, nil
+	},
+	newStore: func(config.Config) (anyStore, error) {
+		return nil, errors.New("whitelist store adapter is not configured yet")
+	},
+	newClient: func(config.Config) (tcr.Client, error) {
+		return nil, errors.New("tcr client adapter is not configured yet")
+	},
+	run:         apply.Run,
+	writeJSON:   jsonfile.Write,
+	writeReport: writeApplyReport,
+	now:         time.Now,
+}
+
 func SetVersionInfo(info version.Info) {
 	defaultVersionInfo = info
 }
@@ -89,6 +122,14 @@ func overridePlanDeps(deps planDependencies) func() {
 	planDeps = deps
 	return func() {
 		planDeps = previous
+	}
+}
+
+func overrideApplyDeps(deps applyDependencies) func() {
+	previous := applyDeps
+	applyDeps = deps
+	return func() {
+		applyDeps = previous
 	}
 }
 
@@ -113,6 +154,8 @@ func runWithVersionInfo(ctx context.Context, args []string, stdout io.Writer, st
 		return runWhitelist(ctx, args[1:], stderr)
 	case "plan":
 		return runPlan(ctx, args[1:], stderr)
+	case "apply":
+		return runApply(ctx, args[1:], stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		return 2
@@ -318,5 +361,76 @@ func writeCleanupReport(path string, plan model.CleanupPlan, debug planner.Debug
 	data := []byte(report.Cleanup(plan, planner.ReportData{
 		WhitelistedButAbsent: debug.WhitelistedButAbsent,
 	}))
+	return os.WriteFile(path, data, 0600)
+}
+
+func runApply(ctx context.Context, args []string, stderr io.Writer) int {
+	flags := flag.NewFlagSet("apply", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+
+	var configPath string
+	var planPath string
+	var confirmPlanID string
+	var reportPath string
+	var resultPath string
+
+	flags.StringVar(&configPath, "config", "", "config path")
+	flags.StringVar(&planPath, "plan", "", "cleanup plan path")
+	flags.StringVar(&confirmPlanID, "confirm-plan-id", "", "plan id confirmation")
+	flags.StringVar(&reportPath, "report", "", "apply report path")
+	flags.StringVar(&resultPath, "result", "", "apply result output path")
+
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if configPath == "" || planPath == "" || confirmPlanID == "" || reportPath == "" || resultPath == "" {
+		fmt.Fprintln(stderr, "--config, --plan, --confirm-plan-id, --report, and --result are required")
+		return 2
+	}
+
+	cfg, err := applyDeps.loadConfig(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 2
+	}
+	plan, err := applyDeps.readPlan(planPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "read cleanup plan: %v\n", err)
+		return 1
+	}
+	store, err := applyDeps.newStore(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "build whitelist store: %v\n", err)
+		return 1
+	}
+	whitelistData, err := store.GetLatest(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "fetch whitelist: %v\n", err)
+		return 1
+	}
+	client, err := applyDeps.newClient(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "build tcr client: %v\n", err)
+		return 1
+	}
+
+	result, runErr := applyDeps.run(ctx, cfg, plan, confirmPlanID, whitelistData, client, applyDeps.now())
+	if err := applyDeps.writeJSON(resultPath, result); err != nil {
+		fmt.Fprintf(stderr, "write apply result: %v\n", err)
+		return 1
+	}
+	if err := applyDeps.writeReport(reportPath, result); err != nil {
+		fmt.Fprintf(stderr, "write apply report: %v\n", err)
+		return 1
+	}
+	if runErr != nil {
+		fmt.Fprintf(stderr, "apply cleanup plan: %v\n", runErr)
+		return 1
+	}
+	return 0
+}
+
+func writeApplyReport(path string, result model.ApplyResult) error {
+	data := []byte(report.Apply(result))
 	return os.WriteFile(path, data, 0600)
 }
