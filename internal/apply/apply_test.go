@@ -54,6 +54,39 @@ func TestRunRejectsUnsupportedPlanSchema(t *testing.T) {
 	}
 }
 
+func TestRunRejectsMissingPlanEnvironment(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+	plan.Environment = ""
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, model.Whitelist{}, &fakeClient{}, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "plan environment is required") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestRunRejectsMissingPlanSourceInstanceID(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+	plan.SourceInstanceID = ""
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, model.Whitelist{}, &fakeClient{}, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "plan source_instance_id is required") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestRunRejectsMissingPlanID(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan()
+	plan.PlanID = ""
+
+	_, err := Run(context.Background(), cfg, plan, "20260707-100000-tcr-abc123", model.Whitelist{}, &fakeClient{}, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "plan id is required") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
 func TestRunSkipsNewlyWhitelistedAction(t *testing.T) {
 	cfg := validConfig()
 	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
@@ -166,6 +199,65 @@ func TestRunStopsAfterFirstDeleteFailure(t *testing.T) {
 	}
 	if len(client.existsCalls) != 2 {
 		t.Fatalf("exists calls = %#v, want 2", client.existsCalls)
+	}
+}
+
+func TestRunRejectsActionWithWrongSourceInstanceIDWithoutClientCalls(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	plan.Actions[0].SourceInstanceID = "tcr-other"
+	client := &fakeClient{}
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "action source_instance_id must match") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 || len(client.deleteCalls) != 0 {
+		t.Fatalf("exists calls = %#v, delete calls = %#v, want none", client.existsCalls, client.deleteCalls)
+	}
+}
+
+func TestRunRejectsActionOutsideConfiguredRepositoryWithoutClientCalls(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("other-charts", "bk-app", "1.0.0"))
+	client := &fakeClient{}
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "action source repository is outside configured cleanup scope") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 || len(client.deleteCalls) != 0 {
+		t.Fatalf("exists calls = %#v, delete calls = %#v, want none", client.existsCalls, client.deleteCalls)
+	}
+}
+
+func TestRunRejectsActionWithUnsupportedActionStringWithoutClientCalls(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	plan.Actions[0].Action = "keep_chart_version"
+	client := &fakeClient{}
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "unsupported plan action") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 || len(client.deleteCalls) != 0 {
+		t.Fatalf("exists calls = %#v, delete calls = %#v, want none", client.existsCalls, client.deleteCalls)
+	}
+}
+
+func TestRunRejectsActionWithMissingIdentityFieldWithoutClientCalls(t *testing.T) {
+	cfg := validConfig()
+	plan := validPlan(planAction("stable-charts", "bk-app", "1.0.0"))
+	plan.Actions[0].ChartVersion = ""
+	client := &fakeClient{}
+
+	_, err := Run(context.Background(), cfg, plan, plan.PlanID, emptyWhitelist(cfg.Environment), client, parseRFC3339(t, "2026-07-07T10:00:00+08:00"))
+	if err == nil || !strings.Contains(err.Error(), "action source identity fields are required") {
+		t.Fatalf("Run error = %v", err)
+	}
+	if len(client.existsCalls) != 0 || len(client.deleteCalls) != 0 {
+		t.Fatalf("exists calls = %#v, delete calls = %#v, want none", client.existsCalls, client.deleteCalls)
 	}
 }
 

@@ -20,17 +20,26 @@ func Run(ctx context.Context, cfg config.Config, plan model.CleanupPlan, confirm
 	if plan.SchemaVersion != 1 {
 		return result, fmt.Errorf("plan schema_version must be 1, got %d", plan.SchemaVersion)
 	}
+	if plan.PlanID == "" {
+		return result, fmt.Errorf("plan id is required")
+	}
+	if plan.Environment == "" {
+		return result, fmt.Errorf("plan environment is required")
+	}
+	if plan.Environment != cfg.Environment {
+		return result, fmt.Errorf("plan environment must match config environment %q, got %q", cfg.Environment, plan.Environment)
+	}
+	if plan.SourceInstanceID == "" {
+		return result, fmt.Errorf("plan source_instance_id is required")
+	}
+	if plan.SourceInstanceID != cfg.Registry.SourceInstanceID {
+		return result, fmt.Errorf("plan source_instance_id must match config source_instance_id %q, got %q", cfg.Registry.SourceInstanceID, plan.SourceInstanceID)
+	}
 	if confirmPlanID == "" {
 		return result, fmt.Errorf("confirm plan id is required")
 	}
 	if confirmPlanID != plan.PlanID {
 		return result, fmt.Errorf("confirm plan id %q does not match plan id %q", confirmPlanID, plan.PlanID)
-	}
-	if plan.Environment != "" && plan.Environment != cfg.Environment {
-		return result, fmt.Errorf("plan environment must match config environment %q, got %q", cfg.Environment, plan.Environment)
-	}
-	if plan.SourceInstanceID != "" && plan.SourceInstanceID != cfg.Registry.SourceInstanceID {
-		return result, fmt.Errorf("plan source_instance_id must match config source_instance_id %q, got %q", cfg.Registry.SourceInstanceID, plan.SourceInstanceID)
 	}
 
 	expiresAt, err := time.Parse(time.RFC3339, plan.ExpiresAt)
@@ -56,6 +65,10 @@ func Run(ctx context.Context, cfg config.Config, plan model.CleanupPlan, confirm
 	}
 
 	for _, action := range plan.Actions {
+		if err := validateAction(cfg, action); err != nil {
+			return result, err
+		}
+
 		id := action.SourceIdentity
 
 		if cfg.Plan.ApplyRevalidatesWhitelist {
@@ -107,4 +120,20 @@ func Run(ctx context.Context, cfg config.Config, plan model.CleanupPlan, confirm
 	}
 
 	return result, nil
+}
+
+func validateAction(cfg config.Config, action model.PlanAction) error {
+	if action.Action != "delete_chart_version" {
+		return fmt.Errorf("unsupported plan action %q", action.Action)
+	}
+	if action.SourceInstanceID == "" || action.SourceNamespace == "" || action.SourceRepository == "" || action.ChartName == "" || action.ChartVersion == "" {
+		return fmt.Errorf("action source identity fields are required")
+	}
+	if action.SourceInstanceID != cfg.Registry.SourceInstanceID {
+		return fmt.Errorf("action source_instance_id must match config source_instance_id %q, got %q", cfg.Registry.SourceInstanceID, action.SourceInstanceID)
+	}
+	if !cfg.AllowsRepository(action.SourceNamespace, action.SourceRepository) {
+		return fmt.Errorf("action source repository is outside configured cleanup scope: %s/%s", action.SourceNamespace, action.SourceRepository)
+	}
+	return nil
 }
