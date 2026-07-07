@@ -2,6 +2,7 @@ package whitelist
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -86,7 +87,7 @@ func addWithNow(ctx context.Context, cfg config.Config, store artifact.Store, ch
 		return Result{}, fmt.Errorf("at least one entry is required")
 	}
 	for _, entry := range request.Entries {
-		if err := validateEntry(cfg, entry); err != nil {
+		if err := validateEntry(cfg, request, entry); err != nil {
 			return Result{}, err
 		}
 	}
@@ -177,7 +178,7 @@ func addWithNow(ctx context.Context, cfg config.Config, store artifact.Store, ch
 		merged.Entries = append(merged.Entries, existingByKey[key])
 	}
 
-	historyKey := buildHistoryKey(cfg.WhitelistStore.HistoryPrefix, now())
+	historyKey := buildHistoryKey(cfg.WhitelistStore.HistoryPrefix, now(), request, requestedIDs)
 	result.HistoryKey = historyKey
 
 	if err := store.PutHistory(ctx, historyKey, merged); err != nil {
@@ -193,12 +194,26 @@ func addWithNow(ctx context.Context, cfg config.Config, store artifact.Store, ch
 	return result, nil
 }
 
-func validateEntry(cfg config.Config, entry EntryRequest) error {
+func validateEntry(cfg config.Config, request AddRequest, entry EntryRequest) error {
 	if entry.SourceNamespace == "" || entry.SourceRepository == "" || entry.ChartName == "" || entry.ChartVersion == "" {
 		return fmt.Errorf("source_namespace, source_repository, chart_name, and chart_version are required")
 	}
 	if !cfg.AllowsRepository(entry.SourceNamespace, entry.SourceRepository) {
 		return fmt.Errorf("unknown source repository %s/%s", entry.SourceNamespace, entry.SourceRepository)
+	}
+	if entry.AllowAbsent && request.Source != "manual-backfill" {
+		return fmt.Errorf("allow_absent is only supported for manual-backfill")
+	}
+	if entry.AllowAbsent {
+		if request.Operator == "" {
+			return fmt.Errorf("operator is required when allow_absent is true")
+		}
+		if firstNonEmpty(entry.Reason, request.Reason) == "" {
+			return fmt.Errorf("reason is required when allow_absent is true")
+		}
+		if firstNonEmpty(entry.TicketURL, request.TicketURL) == "" {
+			return fmt.Errorf("ticket_url is required when allow_absent is true")
+		}
 	}
 	return nil
 }
@@ -270,8 +285,19 @@ func existingEntry(entries []model.WhitelistEntry, key string) (model.WhitelistE
 	return model.WhitelistEntry{}, false
 }
 
-func buildHistoryKey(prefix string, now time.Time) string {
-	return strings.TrimRight(prefix, "/") + "/" + now.Format("20060102T150405-0700") + ".json"
+func buildHistoryKey(prefix string, now time.Time, request AddRequest, ids []model.SourceIdentity) string {
+	timestamp := now.UTC().Format("20060102T150405.000000000Z")
+	return strings.TrimRight(prefix, "/") + "/" + timestamp + "-" + historyRequestSuffix(request, ids) + ".json"
+}
+
+func historyRequestSuffix(request AddRequest, ids []model.SourceIdentity) string {
+	keys := make([]string, 0, len(ids))
+	for _, id := range ids {
+		keys = append(keys, id.Key())
+	}
+	sort.Strings(keys)
+	sum := sha256.Sum256([]byte(request.Source + "\n" + strings.Join(keys, "\n")))
+	return fmt.Sprintf("%x", sum[:6])
 }
 
 func firstNonEmpty(values ...string) string {

@@ -78,6 +78,35 @@ func TestAddReleaseCIRequiresSourceChartExistence(t *testing.T) {
 	}
 }
 
+func TestAddRejectsAllowAbsentOutsideManualBackfill(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	store := &fakeStore{}
+	checker := &fakePresenceChecker{}
+
+	_, err := Add(context.Background(), cfg, store, checker, AddRequest{
+		Source: "release-ci",
+		Commit: "abc123",
+		Entries: []EntryRequest{{
+			SourceNamespace:  "blueking",
+			SourceRepository: "stable-charts",
+			ChartName:        "bk-foo",
+			ChartVersion:     "1.2.3",
+			AllowAbsent:      true,
+		}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "allow_absent is only supported for manual-backfill") {
+		t.Fatalf("expected allow_absent validation error, got %v", err)
+	}
+	if len(store.calls) != 0 {
+		t.Fatalf("store should not be touched, got calls %v", store.calls)
+	}
+	if got := len(checker.seen); got != 0 {
+		t.Fatalf("source checks should not run, got %d", got)
+	}
+}
+
 func TestAddManualBackfillAllowsAbsentOnlyWithAllowAbsent(t *testing.T) {
 	t.Parallel()
 
@@ -124,6 +153,108 @@ func TestAddManualBackfillAllowsAbsentOnlyWithAllowAbsent(t *testing.T) {
 	}
 	if got := store.latestWritten.Entries[0].RegisteredWithoutSourcePresence; !got {
 		t.Fatalf("RegisteredWithoutSourcePresence = %v, want true", got)
+	}
+}
+
+func TestAddManualBackfillAllowAbsentRequiresAuditMetadata(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	identity := testIdentity()
+
+	testCases := []struct {
+		name    string
+		request AddRequest
+		wantErr string
+	}{
+		{
+			name: "missing operator",
+			request: AddRequest{
+				Source:    "manual-backfill",
+				Reason:    "historical external release",
+				TicketURL: "https://example.com/change/123",
+				Entries: []EntryRequest{{
+					SourceNamespace:  identity.SourceNamespace,
+					SourceRepository: identity.SourceRepository,
+					ChartName:        identity.ChartName,
+					ChartVersion:     identity.ChartVersion,
+					AllowAbsent:      true,
+				}},
+			},
+			wantErr: "operator is required when allow_absent is true",
+		},
+		{
+			name: "missing reason",
+			request: AddRequest{
+				Source:    "manual-backfill",
+				Operator:  "alice",
+				TicketURL: "https://example.com/change/123",
+				Entries: []EntryRequest{{
+					SourceNamespace:  identity.SourceNamespace,
+					SourceRepository: identity.SourceRepository,
+					ChartName:        identity.ChartName,
+					ChartVersion:     identity.ChartVersion,
+					AllowAbsent:      true,
+				}},
+			},
+			wantErr: "reason is required when allow_absent is true",
+		},
+		{
+			name: "missing ticket",
+			request: AddRequest{
+				Source:   "manual-backfill",
+				Operator: "alice",
+				Reason:   "historical external release",
+				Entries: []EntryRequest{{
+					SourceNamespace:  identity.SourceNamespace,
+					SourceRepository: identity.SourceRepository,
+					ChartName:        identity.ChartName,
+					ChartVersion:     identity.ChartVersion,
+					AllowAbsent:      true,
+				}},
+			},
+			wantErr: "ticket_url is required when allow_absent is true",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeStore{}
+			checker := &fakePresenceChecker{}
+
+			_, err := Add(context.Background(), cfg, store, checker, tc.request)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+			if len(store.calls) != 0 {
+				t.Fatalf("store should not be touched, got calls %v", store.calls)
+			}
+			if got := len(checker.seen); got != 0 {
+				t.Fatalf("source checks should not run, got %d", got)
+			}
+		})
+	}
+
+	store := &fakeStore{}
+	checker := &fakePresenceChecker{}
+	_, err := Add(context.Background(), cfg, store, checker, AddRequest{
+		Source:   "manual-backfill",
+		Operator: "alice",
+		Entries: []EntryRequest{{
+			SourceNamespace:  identity.SourceNamespace,
+			SourceRepository: identity.SourceRepository,
+			ChartName:        identity.ChartName,
+			ChartVersion:     identity.ChartVersion,
+			AllowAbsent:      true,
+			Reason:           "historical external release",
+			TicketURL:        "https://example.com/change/123",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("expected audit-complete manual backfill to succeed, got %v", err)
+	}
+	if got := len(checker.seen); got != 0 {
+		t.Fatalf("allow_absent should skip source presence checks, got %d", got)
 	}
 }
 
@@ -206,6 +337,62 @@ func TestAddResultUsesSchemaVersionOneAndPersistsInOrder(t *testing.T) {
 	}
 	if got, want := store.verifiedIDs, []model.SourceIdentity{testIdentity()}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("verified ids = %#v, want %#v", got, want)
+	}
+}
+
+func TestAddHistoryKeyDoesNotCollideForDistinctRequestsInSameSecond(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	now := time.Date(2026, 7, 7, 10, 0, 0, 123456789, time.FixedZone("CST", 8*60*60))
+
+	store1 := &fakeStore{}
+	result1, err := addWithNow(context.Background(), cfg, store1, &fakePresenceChecker{
+		existsByKey: map[string]bool{testIdentity().Key(): true},
+	}, AddRequest{
+		Source:  "release-ci",
+		Commit:  "abc123",
+		Entries: []EntryRequest{testEntryRequest()},
+	}, func() time.Time {
+		return now
+	})
+	if err != nil {
+		t.Fatalf("first Add returned error: %v", err)
+	}
+
+	otherEntry := EntryRequest{
+		SourceNamespace:  "blueking",
+		SourceRepository: "preview-charts",
+		ChartName:        "bk-bar",
+		ChartVersion:     "2.0.0",
+	}
+	otherIdentity := model.SourceIdentity{
+		SourceInstanceID: "tcr-abc123",
+		SourceNamespace:  "blueking",
+		SourceRepository: "preview-charts",
+		ChartName:        "bk-bar",
+		ChartVersion:     "2.0.0",
+	}
+	store2 := &fakeStore{}
+	result2, err := addWithNow(context.Background(), cfg, store2, &fakePresenceChecker{
+		existsByKey: map[string]bool{otherIdentity.Key(): true},
+	}, AddRequest{
+		Source:  "release-ci",
+		Commit:  "abc123",
+		Entries: []EntryRequest{otherEntry},
+	}, func() time.Time {
+		return now
+	})
+	if err != nil {
+		t.Fatalf("second Add returned error: %v", err)
+	}
+
+	if result1.HistoryKey == result2.HistoryKey {
+		t.Fatalf("history keys collided: %q", result1.HistoryKey)
+	}
+	wantPrefix := cfg.WhitelistStore.HistoryPrefix + "20260707T020000.123456789Z-"
+	if !strings.HasPrefix(result1.HistoryKey, wantPrefix) || !strings.HasPrefix(result2.HistoryKey, wantPrefix) {
+		t.Fatalf("history keys %q and %q should share UTC prefix %q", result1.HistoryKey, result2.HistoryKey, wantPrefix)
 	}
 }
 
