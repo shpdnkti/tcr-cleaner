@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "environment": "tcr-abc123",
+  "updated_at": "2026-07-07T09:30:00+08:00",
+  "entries": [
+    {
+      "source_instance_id": "tcr-abc123",
+      "source_namespace": "blueking",
+      "source_repository": "stable-charts",
+      "chart_name": "bk-app",
+      "chart_version": "01",
+      "source": "release-ci",
+      "released_at": "2026-02-02T10:00:00+08:00",
+      "commit": "abc123",
+      "operator": "pipeline",
+      "reason": "external release",
+      "ticket_url": "https://example.com/change/123",
+      "registered_without_source_presence": false
+    }
+  ]
+}
