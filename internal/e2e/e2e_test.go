@@ -141,6 +141,9 @@ func TestCLIPlanAndApplyFixtureFlow(t *testing.T) {
 		if len(plan.Actions) != 1 {
 			t.Fatalf("delete actions = %d, want 1", len(plan.Actions))
 		}
+		if got := plan.Actions[0].Action; got != "delete_chart_version" {
+			t.Fatalf("action = %q, want delete_chart_version", got)
+		}
 		if got := plan.Actions[0].SourceIdentity; got != sourceIdentity("blueking", "stable-charts", "bk-app", "02") {
 			t.Fatalf("delete action = %#v", got)
 		}
