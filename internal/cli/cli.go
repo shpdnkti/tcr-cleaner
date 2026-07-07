@@ -7,10 +7,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/shpdnkti/tcr-cleaner/internal/artifact"
 	"github.com/shpdnkti/tcr-cleaner/internal/config"
 	"github.com/shpdnkti/tcr-cleaner/internal/jsonfile"
+	"github.com/shpdnkti/tcr-cleaner/internal/model"
+	"github.com/shpdnkti/tcr-cleaner/internal/planner"
+	"github.com/shpdnkti/tcr-cleaner/internal/tcr"
 	"github.com/shpdnkti/tcr-cleaner/internal/version"
 	"github.com/shpdnkti/tcr-cleaner/internal/whitelist"
 )
@@ -43,6 +48,38 @@ var whitelistAddDeps = whitelistAddDependencies{
 	writeJSON: jsonfile.Write,
 }
 
+type planDependencies struct {
+	loadConfig  func(path string) (config.Config, error)
+	newStore    func(cfg config.Config) (anyStore, error)
+	newClient   func(cfg config.Config) (tcr.Client, error)
+	build       func(ctx context.Context, cfg config.Config, whitelist model.Whitelist, charts []model.ChartVersion, now time.Time) (model.CleanupPlan, planner.DebugKept, error)
+	writeJSON   func(path string, value any) error
+	writeReport func(path string, plan model.CleanupPlan) error
+	now         func() time.Time
+}
+
+var planDeps = planDependencies{
+	loadConfig: config.Load,
+	newStore: func(config.Config) (anyStore, error) {
+		return nil, errors.New("whitelist store adapter is not configured yet")
+	},
+	newClient: func(config.Config) (tcr.Client, error) {
+		return nil, errors.New("tcr client adapter is not configured yet")
+	},
+	build:     planner.Build,
+	writeJSON: jsonfile.Write,
+	writeReport: func(path string, plan model.CleanupPlan) error {
+		var builder strings.Builder
+		builder.WriteString("# Cleanup Report\n\n")
+		builder.WriteString("Plan ID: ")
+		builder.WriteString(plan.PlanID)
+		builder.WriteString("\n\n")
+		builder.WriteString("Image deletion is deferred.\n")
+		return os.WriteFile(path, []byte(builder.String()), 0600)
+	},
+	now: time.Now,
+}
+
 func SetVersionInfo(info version.Info) {
 	defaultVersionInfo = info
 }
@@ -52,6 +89,14 @@ func overrideWhitelistAddDeps(deps whitelistAddDependencies) func() {
 	whitelistAddDeps = deps
 	return func() {
 		whitelistAddDeps = previous
+	}
+}
+
+func overridePlanDeps(deps planDependencies) func() {
+	previous := planDeps
+	planDeps = deps
+	return func() {
+		planDeps = previous
 	}
 }
 
@@ -74,6 +119,8 @@ func runWithVersionInfo(ctx context.Context, args []string, stdout io.Writer, st
 		return 0
 	case "whitelist":
 		return runWhitelist(ctx, args[1:], stderr)
+	case "plan":
+		return runPlan(ctx, args[1:], stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		return 2
@@ -195,6 +242,81 @@ func runWhitelistAdd(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	if err := whitelistAddDeps.writeJSON(resultPath, result); err != nil {
 		fmt.Fprintf(stderr, "write result: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runPlan(ctx context.Context, args []string, stderr io.Writer) int {
+	flags := flag.NewFlagSet("plan", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+
+	var configPath string
+	var outputPath string
+	var reportPath string
+	var debugKeptOutput string
+
+	flags.StringVar(&configPath, "config", "", "config path")
+	flags.StringVar(&outputPath, "output", "", "cleanup plan output path")
+	flags.StringVar(&reportPath, "report", "", "cleanup report path")
+	flags.StringVar(&debugKeptOutput, "debug-kept-output", "", "debug kept output path")
+
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if configPath == "" || outputPath == "" || reportPath == "" {
+		fmt.Fprintln(stderr, "--config, --output, and --report are required")
+		return 2
+	}
+
+	cfg, err := planDeps.loadConfig(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+	store, err := planDeps.newStore(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "build whitelist store: %v\n", err)
+		return 1
+	}
+	whitelistData, err := store.GetLatest(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "fetch whitelist: %v\n", err)
+		return 1
+	}
+	client, err := planDeps.newClient(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "build tcr client: %v\n", err)
+		return 1
+	}
+
+	charts := make([]model.ChartVersion, 0)
+	for _, repo := range cfg.SourceRepositories {
+		repoCharts, listErr := client.ListChartVersions(ctx, repo.SourceNamespace, repo.SourceRepository)
+		if listErr != nil {
+			fmt.Fprintf(stderr, "list chart versions for %s/%s: %v\n", repo.SourceNamespace, repo.SourceRepository, listErr)
+			return 1
+		}
+		charts = append(charts, repoCharts...)
+	}
+
+	plan, debug, err := planDeps.build(ctx, cfg, whitelistData, charts, planDeps.now())
+	if err != nil {
+		fmt.Fprintf(stderr, "build plan: %v\n", err)
+		return 1
+	}
+	if err := planDeps.writeJSON(outputPath, plan); err != nil {
+		fmt.Fprintf(stderr, "write cleanup plan: %v\n", err)
+		return 1
+	}
+	if debugKeptOutput != "" {
+		if err := planDeps.writeJSON(debugKeptOutput, debug); err != nil {
+			fmt.Fprintf(stderr, "write debug kept output: %v\n", err)
+			return 1
+		}
+	}
+	if err := planDeps.writeReport(reportPath, plan); err != nil {
+		fmt.Fprintf(stderr, "write cleanup report: %v\n", err)
 		return 1
 	}
 	return 0
