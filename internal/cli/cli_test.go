@@ -340,13 +340,15 @@ func TestRunPlanReportIncludesPlannerDetails(t *testing.T) {
 						ImageCleanup:             "deferred",
 					}},
 				}, planner.DebugKept{
-					WhitelistedButAbsent: []model.SourceIdentity{{
-						SourceInstanceID: "tcr-abc123",
-						SourceNamespace:  "blueking",
-						SourceRepository: "stable-charts",
-						ChartName:        "bk-missing",
-						ChartVersion:     "9.9.9",
-					}},
+					ReportData: planner.ReportData{
+						WhitelistedButAbsent: []model.SourceIdentity{{
+							SourceInstanceID: "tcr-abc123",
+							SourceNamespace:  "blueking",
+							SourceRepository: "stable-charts",
+							ChartName:        "bk-missing",
+							ChartVersion:     "9.9.9",
+						}},
+					},
 				}, nil
 		},
 		writeJSON:   originalPlanDeps.writeJSON,
@@ -375,18 +377,21 @@ func TestRunPlanReportIncludesPlannerDetails(t *testing.T) {
 	}
 	report := string(reportBytes)
 	for _, want := range []string{
+		"# Cleanup Report",
 		"20260707-100000-tcr-abc123",
 		"tcr-gz",
-		"Total chart versions scanned: 11",
-		"Delete chart versions: 1",
 		"blueking/stable-charts",
-		"bk-foo",
-		"1.2.3",
+		"## Deletions",
+		"#### bk-foo",
+		"| blueking | stable-charts | bk-foo | 1.2.3 |",
 		"2026-02-01T12:00:00+08:00",
+		"pushed_at",
 		"older_than_90_days_and_not_latest_10_and_not_whitelisted",
+		"whitelisted_but_absent",
 		"bk-missing",
+		"Plan Expiration",
 		"2026-07-08T10:00:00+08:00",
-		"Image deletion is deferred",
+		"Image deletion is deferred.",
 	} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("report missing %q\nreport:\n%s", want, report)

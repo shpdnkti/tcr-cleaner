@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/shpdnkti/tcr-cleaner/internal/artifact"
@@ -15,6 +14,7 @@ import (
 	"github.com/shpdnkti/tcr-cleaner/internal/jsonfile"
 	"github.com/shpdnkti/tcr-cleaner/internal/model"
 	"github.com/shpdnkti/tcr-cleaner/internal/planner"
+	"github.com/shpdnkti/tcr-cleaner/internal/report"
 	"github.com/shpdnkti/tcr-cleaner/internal/tcr"
 	"github.com/shpdnkti/tcr-cleaner/internal/version"
 	"github.com/shpdnkti/tcr-cleaner/internal/whitelist"
@@ -68,7 +68,7 @@ var planDeps = planDependencies{
 	},
 	build:       planner.Build,
 	writeJSON:   jsonfile.Write,
-	writeReport: writeSimplePlanReport,
+	writeReport: writeCleanupReport,
 	now:         time.Now,
 }
 
@@ -314,88 +314,9 @@ func runPlan(ctx context.Context, args []string, stderr io.Writer) int {
 	return 0
 }
 
-func writeSimplePlanReport(path string, plan model.CleanupPlan, debug planner.DebugKept) error {
-	var builder strings.Builder
-	builder.WriteString("# Cleanup Report\n\n")
-	builder.WriteString("- Plan ID: " + plan.PlanID + "\n")
-	builder.WriteString("- Source instance: " + plan.SourceInstanceID + "\n")
-	builder.WriteString("- Source name: " + plan.SourceName + "\n")
-	builder.WriteString("- Created at: " + plan.CreatedAt + "\n")
-	builder.WriteString("- Expires at: " + plan.ExpiresAt + "\n")
-	builder.WriteString("- Total chart versions scanned: " + fmt.Sprintf("%d", plan.Summary.TotalChartVersions) + "\n")
-	builder.WriteString("- Delete chart versions: " + fmt.Sprintf("%d", plan.Summary.DeleteChartVersions) + "\n")
-	builder.WriteString("- Image deletion is deferred.\n\n")
-
-	builder.WriteString("## Source Repositories\n\n")
-	for _, repo := range plan.SourceRepositories {
-		builder.WriteString("- " + repo.SourceNamespace + "/" + repo.SourceRepository + "\n")
-	}
-	builder.WriteString("\n## Repository Limit Checks\n\n")
-	if len(plan.Summary.DeleteLimitsByRepository) == 0 {
-		builder.WriteString("- None\n")
-	} else {
-		for _, check := range plan.Summary.DeleteLimitsByRepository {
-			builder.WriteString(fmt.Sprintf("- %s/%s: scanned=%d delete=%d max_count=%d max_percent=%d passed=%t\n",
-				check.SourceNamespace,
-				check.SourceRepository,
-				check.ScannedChartVersions,
-				check.DeleteChartVersions,
-				check.MaxCount,
-				check.MaxPercent,
-				check.Passed,
-			))
-		}
-	}
-
-	builder.WriteString("\n## Chart Limit Checks\n\n")
-	if len(plan.Summary.DeleteLimitsByChart) == 0 {
-		builder.WriteString("- None\n")
-	} else {
-		for _, check := range plan.Summary.DeleteLimitsByChart {
-			builder.WriteString(fmt.Sprintf("- %s/%s/%s: scanned=%d delete=%d max_count=%d max_percent=%d passed=%t\n",
-				check.SourceNamespace,
-				check.SourceRepository,
-				check.ChartName,
-				check.ScannedChartVersions,
-				check.DeleteChartVersions,
-				check.MaxCount,
-				check.MaxPercent,
-				check.Passed,
-			))
-		}
-	}
-
-	builder.WriteString("\n## Delete Actions\n\n")
-	if len(plan.Actions) == 0 {
-		builder.WriteString("- None\n")
-	} else {
-		for _, action := range plan.Actions {
-			builder.WriteString(fmt.Sprintf("- %s/%s/%s:%s | %s | %s | %s\n",
-				action.SourceNamespace,
-				action.SourceRepository,
-				action.ChartName,
-				action.ChartVersion,
-				action.EffectiveTimestamp,
-				action.EffectiveTimestampSource,
-				action.Reason,
-			))
-		}
-	}
-
-	builder.WriteString("\n## Whitelisted But Absent\n\n")
-	if len(debug.WhitelistedButAbsent) == 0 {
-		builder.WriteString("- None\n")
-	} else {
-		for _, identity := range debug.WhitelistedButAbsent {
-			builder.WriteString(fmt.Sprintf("- %s/%s/%s:%s\n",
-				identity.SourceNamespace,
-				identity.SourceRepository,
-				identity.ChartName,
-				identity.ChartVersion,
-			))
-		}
-	}
-
-	data := []byte(builder.String())
+func writeCleanupReport(path string, plan model.CleanupPlan, debug planner.DebugKept) error {
+	data := []byte(report.Cleanup(plan, planner.ReportData{
+		WhitelistedButAbsent: debug.WhitelistedButAbsent,
+	}))
 	return os.WriteFile(path, data, 0600)
 }

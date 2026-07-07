@@ -11,8 +11,8 @@ import (
 )
 
 type DebugKept struct {
-	Kept                 []DebugKeptEntry       `json:"kept"`
-	WhitelistedButAbsent []model.SourceIdentity `json:"whitelisted_but_absent"`
+	Kept []DebugKeptEntry `json:"kept"`
+	ReportData
 }
 
 type DebugKeptEntry struct {
@@ -20,6 +20,10 @@ type DebugKeptEntry struct {
 	Reason                   string `json:"reason"`
 	EffectiveTimestamp       string `json:"effective_timestamp,omitempty"`
 	EffectiveTimestampSource string `json:"effective_timestamp_source,omitempty"`
+}
+
+type ReportData struct {
+	WhitelistedButAbsent []model.SourceIdentity `json:"whitelisted_but_absent"`
 }
 
 type evaluatedChart struct {
