@@ -140,7 +140,7 @@ func Run(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer)
 func runWithVersionInfo(ctx context.Context, args []string, stdout io.Writer, stderr io.Writer, info version.Info) int {
 	_ = ctx
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: tcr-cleaner <version|whitelist|plan|apply>")
+		fmt.Fprintln(stderr, "usage: tcr-cleaner <version|validate-config|whitelist|plan|apply>")
 		return 2
 	}
 	switch args[0] {
@@ -150,6 +150,8 @@ func runWithVersionInfo(ctx context.Context, args []string, stdout io.Writer, st
 			return 1
 		}
 		return 0
+	case "validate-config":
+		return runValidateConfig(args[1:], stdout, stderr)
 	case "whitelist":
 		return runWhitelist(ctx, args[1:], stderr)
 	case "plan":
@@ -160,6 +162,30 @@ func runWithVersionInfo(ctx context.Context, args []string, stdout io.Writer, st
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		return 2
 	}
+}
+
+func runValidateConfig(args []string, stdout io.Writer, stderr io.Writer) int {
+	flags := flag.NewFlagSet("validate-config", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+
+	var configPath string
+	flags.StringVar(&configPath, "config", "", "config path")
+
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if configPath == "" {
+		fmt.Fprintln(stderr, "--config is required")
+		return 2
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "load config: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "config valid for %s\n", cfg.Environment)
+	return 0
 }
 
 func runWhitelist(ctx context.Context, args []string, stderr io.Writer) int {

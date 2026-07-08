@@ -97,6 +97,46 @@ func TestRunWhitelistAddSingleEntry(t *testing.T) {
 	}
 }
 
+func TestRunValidateConfigLoadsConfigWithoutProviderAdapters(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := Run(context.Background(), []string{
+		"validate-config",
+		"--config", "../../config/tcr-abc123.yaml",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("Run code = %d, stderr = %q", code, stderr.String())
+	}
+	if got := stdout.String(); !strings.Contains(got, "config valid for tcr-abc123") {
+		t.Fatalf("stdout = %q", got)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+func TestRunValidateConfigRejectsInvalidConfig(t *testing.T) {
+	path := t.TempDir() + "/invalid.yaml"
+	if err := os.WriteFile(path, []byte("config_schema_version: 2\n"), 0600); err != nil {
+		t.Fatalf("write invalid config: %v", err)
+	}
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := Run(context.Background(), []string{
+		"validate-config",
+		"--config", path,
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("Run code = %d, want 1", code)
+	}
+	if got := stderr.String(); !strings.Contains(got, "config_schema_version must be 1") {
+		t.Fatalf("stderr = %q", got)
+	}
+}
+
 func TestRunWhitelistAddRejectsAllowAbsentOutsideManualBackfill(t *testing.T) {
 	cfg := config.Config{
 		Environment: "tcr-abc123",
